@@ -175,6 +175,30 @@ def test_grant_cap_and_exclusivity_across_holders_and_environments(setup):
     assert lease(d_a, "192.0.2.1", "w1").tasks == []
 
 
+def test_per_group_spreads_a_worker_over_targets(setup):
+    """With per_group, one target's backlog doesn't fill the lease: at most per_group tasks of
+    each group, minus what the worker already holds, as for plain leases."""
+    (env, _), eg = setup
+    items = [UpsertItem(f"big{i}.example", group="192.0.2.60") for i in range(6)]
+    items += [UpsertItem(f"s{i}.example", group=f"192.0.2.{70 + i}") for i in range(3)]
+    upsert(env, items)
+    d = dispatcher(env, eg)
+    g = run(lambda c: d.lease(c, ["sites.fetch"], 8, "192.0.2.1", "w1", per_group=1))
+    assert sorted(t["target"] for t in g.tasks) == [
+        "192.0.2.60",
+        "192.0.2.70",
+        "192.0.2.71",
+        "192.0.2.72",
+    ]
+    # What the worker holds counts: nothing more of those groups.
+    held = {t["target"]: 1 for t in g.tasks}
+    g = run(lambda c: d.lease(c, ["sites.fetch"], 8, "192.0.2.1", "w1", per_group=1, held=held))
+    assert g.tasks == []
+    # Without per_group the target's cap still applies (30 s / 10 s = 3), as before.
+    g = run(lambda c: d.lease(c, ["sites.fetch"], 8, "192.0.2.1", "w1"))
+    assert [t["target"] for t in g.tasks] == ["192.0.2.60"] * 2
+
+
 def test_task_without_group_is_still_limited(setup):
     """No group and no provider: the key is the target, with its own lease and cap."""
     (env, _), eg = setup
