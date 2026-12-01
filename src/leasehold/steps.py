@@ -43,13 +43,14 @@ def kafka(
     password: str,
     yes: bool,
     prune: bool,
+    allow_cleanup_change: bool = False,
 ) -> Result:
     from leasehold import kafka as lh_kafka
     from leasehold.kafka import apply as ka
 
     p = lh_kafka.plan(specs, env)
     admin = ka.admin_client(bootstrap, username, password)
-    d = ka.diff(admin, p, [s.name for s in specs])
+    d = ka.diff(admin, p, [s.name for s in specs], allow_cleanup_change=allow_cleanup_change)
     for w in d.warnings:
         out(f"warning  {w}")
     for c in d.changes:

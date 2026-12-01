@@ -518,6 +518,13 @@ class KafkaTopic(_Strict):
         default=None, gt=0, description="Size cap per partition, as a backstop to time retention"
     )
     key: str | None = Field(default=None, description="Payload field used as partition key")
+    cleanup: Literal["delete", "compact", "compact,delete"] = Field(
+        default="delete",
+        description="Kafka cleanup.policy. compact keeps the newest event per key for good (a "
+        "consumer can rebuild from the earliest offset); compact,delete also drops what is "
+        "older than retention. Compaction needs ``key``: every event is keyed by that field, "
+        "and one without it is refused",
+    )
     large_payloads: BucketName | None = Field(
         default=None,
         description="Claim check: a payload whose event would be over the inline limit is "
@@ -525,6 +532,20 @@ class KafkaTopic(_Strict):
         "payload_ref instead. Every component producing the topic must write the bucket. "
         "Claims expire one day after the topic's retention",
     )
+
+    @model_validator(mode="after")
+    def _compaction_needs_keys(self):
+        if self.cleanup != "delete" and not self.key:
+            raise ValueError(
+                f"cleanup {self.cleanup!r} needs `key`: compaction keeps the newest event per "
+                "key, so every event must be keyed"
+            )
+        if self.cleanup == "compact" and self.large_payloads:
+            raise ValueError(
+                "cleanup 'compact' with large_payloads: claims expire after the retention, "
+                "but compacted events are kept for good; use 'compact,delete'"
+            )
+        return self
 
 
 PLAN_LOG = KafkaTopic(

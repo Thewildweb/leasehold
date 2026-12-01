@@ -185,6 +185,9 @@ class EventProducer:
             raise InvalidPayload(f"{topic}: {payloads.error_summary(e)}") from None
         if key is None and spec.key and spec.key in body:
             key = str(body[spec.key])
+        if spec.cleanup != "delete" and not key:
+            # Kafka refuses an unkeyed event on a compacted topic; fail here, with the field.
+            raise ProduceError(f"{topic}: compacted, but the event has no {spec.key!r}")
         event_id = event_id or uuid.uuid4()
         envelope = {
             "event_id": str(event_id),

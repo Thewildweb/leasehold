@@ -148,3 +148,80 @@ def test_dead_letters_are_kept_30_days(specs):
     (t,) = [t for t in kafka.plan(specs, "dev").topics if "dead-letters" in t.name]
     assert (t.name, t.partitions) == ("dev.resolver.dead-letters.v1", 1)
     assert t.config_dict()["retention.ms"] == str(30 * 86400 * 1000)
+
+
+def _entries(**kw):
+    data = yaml.safe_load((FIXTURES / "certwatch" / "service.yml").read_text())
+    data["kafka"]["produces"]["entries"].update(kw)
+    return data
+
+
+def test_compacted_topic():
+    t = _entries(cleanup="compact", key="log_name")
+    p = kafka.plan([ServiceSpec.model_validate(t)], "prod")
+    assert p.topics[0].config_dict()["cleanup.policy"] == "compact"
+    t = _entries(cleanup="compact,delete", key="log_name")
+    p = kafka.plan([ServiceSpec.model_validate(t)], "prod")
+    assert p.topics[0].config_dict()["cleanup.policy"] == "compact,delete"
+
+
+@pytest.mark.parametrize(
+    "kw,message",
+    [
+        ({"cleanup": "compact", "key": None}, "needs `key`"),
+        ({"cleanup": "compact", "key": "log_name", "large_payloads": "claims"}, "compact,delete"),
+        ({"cleanup": "keep"}, "cleanup"),
+    ],
+)
+def test_compaction_is_refused_without_keys(kw, message):
+    with pytest.raises(ValidationError, match=message):
+        ServiceSpec.model_validate(_entries(**kw))
+
+
+class _Admin:
+    """Just enough of AdminClient for diff(): one existing topic, no ACLs."""
+
+    def __init__(self, name, configs):
+        from types import SimpleNamespace as NS
+
+        self.name, self.configs, self.NS = name, configs, NS
+
+    def list_topics(self, timeout):
+        return self.NS(topics={self.name: self.NS(partitions={i: None for i in range(12)})})
+
+    def describe_configs(self, resources, request_timeout):
+        from concurrent.futures import Future
+
+        f = Future()
+        f.set_result({k: self.NS(value=v) for k, v in self.configs.items()})
+        return {resources[0]: f}
+
+    def describe_acls(self, flt, request_timeout):
+        return _done([])
+
+    def describe_user_scram_credentials(self, request_timeout):
+        return _done({})
+
+
+def _done(value):
+    from concurrent.futures import Future
+
+    f = Future()
+    f.set_result(value)
+    return f
+
+
+def test_a_cleanup_change_on_an_existing_topic_needs_permission():
+    from leasehold.kafka import apply as ka
+
+    p = kafka.plan(
+        [ServiceSpec.model_validate(_entries(cleanup="compact", key="log_name"))], "prod"
+    )
+    admin = _Admin("certwatch.entries.v1", {"cleanup.policy": "delete", "retention.ms": "86400000"})
+    d = ka.diff(admin, p, ["certwatch"])
+    assert not any(c.action == "set config" for c in d.changes)
+    assert any("cleanup.policy is delete" in w for w in d.warnings)
+    d = ka.diff(admin, p, ["certwatch"], allow_cleanup_change=True)
+    assert [c.detail for c in d.changes if c.action == "set config"] == [
+        "cleanup.policy=compact (was delete)"
+    ]

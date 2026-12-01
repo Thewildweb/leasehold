@@ -108,6 +108,7 @@ def _cmd_kafka_apply(args: argparse.Namespace) -> int:
     return _run_step(
         steps.kafka, specs, args.env, bootstrap=args.bootstrap, username=args.username,
         password=password, yes=args.yes, prune=args.prune,
+        allow_cleanup_change=args.allow_cleanup_change,
     )  # fmt: skip
 
 
@@ -931,6 +932,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--prune",
         action="store_true",
         help="also delete ACLs of managed principals not in the plan",
+    )
+    ka.add_argument(
+        "--allow-cleanup-change",
+        action="store_true",
+        help="also change cleanup.policy on existing topics (compaction drops events)",
     )
     ka.set_defaults(func=_cmd_kafka_apply)
 
