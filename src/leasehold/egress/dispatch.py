@@ -225,6 +225,8 @@ class Dispatcher:
         holder: str,
         classes: dict[str, str] | None = None,
         leased_by: str | None = None,
+        per_group: int | None = None,
+        held: dict[str, int] | None = None,
     ) -> Grant:
         """Lease up to ``limit`` tasks of target-leased task types for ``holder``.
         ``egress``: the worker's own address, which serves the ``datacenter`` tier (None:
@@ -232,6 +234,9 @@ class Dispatcher:
         class from ``service.yml`` (default: the last class); outside prod it counts
         ``dev_offset`` classes lower. ``holder`` holds the target leases (a worker, or the
         machine's agent); ``leased_by`` (default: ``holder``) is recorded on the tasks.
+        ``per_group``: at most ``per_group - held[group]`` tasks of each task group, as for
+        plain leases (``Frontier.lease``), so one target's backlog can't fill a worker's
+        slots while other targets wait; ``held``: what the worker already holds per group.
         Raises ``EgressRefused`` for an egress that may not lease them."""
         async with conn.transaction():
             types = {
@@ -341,9 +346,16 @@ class Dispatcher:
             room: dict[str, int] = {}
             plan: dict[str, dict] = {}  # target -> lease parameters
             chosen: list[dict] = []
+            group_room: dict[str, int] = {}  # with per_group: what each group may still get
             for c in candidates:
                 if len(chosen) >= limit:
                     break
+                if per_group is not None:
+                    left = group_room.setdefault(
+                        c["grp"], per_group - (held or {}).get(c["grp"], 0)
+                    )
+                    if left <= 0:
+                        continue
                 target = target_of(c["grp"], c["key"])
                 provider = c["provider"]
                 budget = has_budget(provider)
@@ -371,6 +383,8 @@ class Dispatcher:
                         continue  # no tokens for this provider here: other providers' work
                     taken[(c["task_type"], c["key"])] = row
                 room[target] -= 1
+                if per_group is not None:
+                    group_room[c["grp"]] -= 1
                 chosen.append(c)
             if not chosen:
                 return Grant(waiting=dict(waiting))

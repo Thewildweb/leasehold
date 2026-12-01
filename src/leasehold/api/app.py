@@ -1166,6 +1166,8 @@ def create_app(
                     holder,
                     registry.egress_classes,
                     leased_by=leased_by,
+                    per_group=req.per_group,
+                    held=req.held,
                 )
                 rows += grant.tasks
                 targets = grant.targets
