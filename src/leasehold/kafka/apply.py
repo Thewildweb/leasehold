@@ -5,7 +5,7 @@
 What is changed automatically:
 
 - missing topics are created;
-- topic configs that differ from the plan are set;
+- topic configs that differ from the plan are set, except ``cleanup.policy`` (below);
 - missing ACLs are created;
 - ACLs of managed principals that aren't in the plan are deleted, only with ``prune=True``.
 
@@ -14,6 +14,9 @@ What is only reported, never changed automatically:
 - topics that no service declares (deleting a topic deletes its data);
 - partition counts that differ from the plan (adding partitions changes which
   partition a key maps to, so it's a deliberate operation);
+- a changed ``cleanup.policy`` on an existing topic (to compact, Kafka starts dropping all
+  but the newest event per key; from compact, old events start expiring), unless
+  ``allow_cleanup_change=True``;
 - principals without a SCRAM credential (credentials are created by whoever
   stores the password, not by this module).
 
@@ -121,8 +124,11 @@ def _from_binding(b: AclBinding) -> AclPlan | None:
     return AclPlan(b.principal, b.restype.name, b.name, b.operation.name)
 
 
-def diff(admin: AdminClient, plan: KafkaPlan, services: list[str]) -> Diff:
-    """What it takes to make the cluster match ``plan``. ``services``: the planned service names."""
+def diff(
+    admin: AdminClient, plan: KafkaPlan, services: list[str], allow_cleanup_change: bool = False
+) -> Diff:
+    """What it takes to make the cluster match ``plan``. ``services``: the planned service names.
+    ``allow_cleanup_change``: also change ``cleanup.policy`` on existing topics."""
     d = Diff()
     planned = {t.name: t for t in plan.topics}
 
@@ -145,6 +151,12 @@ def diff(admin: AdminClient, plan: KafkaPlan, services: list[str]) -> Diff:
             current = {k: v.value for k, v in fut.result().items()}
             wanted = planned[res.name].config_dict()
             updates = {k: v for k, v in wanted.items() if current.get(k) != v}
+            if "cleanup.policy" in updates and not allow_cleanup_change:
+                d.warnings.append(
+                    f"topic {res.name}: cleanup.policy is {current.get('cleanup.policy')}, "
+                    f"service.yml says {updates.pop('cleanup.policy')}; not changed "
+                    "automatically (--allow-cleanup-change)"
+                )
             if updates:
                 d._config_updates[res.name] = updates
                 for k, v in sorted(updates.items()):

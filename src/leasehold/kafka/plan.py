@@ -64,7 +64,7 @@ DEAD_LETTER_RETENTION = timedelta(days=30)
 def _topic_configs(spec: ServiceSpec, topic_name: str) -> tuple[tuple[str, str], ...]:
     t = spec.topics()[topic_name]
     configs = {
-        "cleanup.policy": "delete",
+        "cleanup.policy": t.cleanup,
         "retention.ms": str(int(t.retention.total_seconds() * 1000)),
     }
     if t.retention_bytes is not None:
