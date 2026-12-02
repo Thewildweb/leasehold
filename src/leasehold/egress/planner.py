@@ -7,7 +7,8 @@ control API plans the next window from:
   ``ip:<address>`` from ``shared_ip``), cut down by the network level: an egress gets
   at most its even share of its /24's and its ASN's budget for the provider;
 - for shared IPs, the fleet cap (``fleet_per_second``) spread over as few egresses as
-  needed;
+  needed, picked from the egresses in use (holding a live target lease) by an
+  environment with demand for that shared IP, or from all egresses when none is;
 - the demand: due tasks per (provider, class) within the horizon, which each
   environment's API publishes (``egress.demand``), spread evenly over the horizon's
   windows.
@@ -126,12 +127,16 @@ def plan_window(
     budgets_per_egress: dict[str, int],
     demand: dict[tuple[str, str], int],
     budgets: Budgets,
+    shared_ip_candidates: dict[str, set[str]] | None = None,
 ) -> list[Allocation]:
     """Allocations for one window.
 
     ``budgets_per_egress``: provider → requests per minute per egress, for providers with
     a budget; ``demand``: (provider, class) → tasks due within the horizon. Shared-IP
-    providers (``ip:``) are planned only when they have demand."""
+    providers (``ip:``) are planned only when they have demand.
+    ``shared_ip_candidates``: shared-IP provider → the egress addresses to pick its
+    egresses from (those in use by an environment with demand for it); a provider
+    without candidates among ``egresses`` picks from all of them."""
     order = budgets.classes.order
     windows = max(1.0, budgets.planning.horizon / budgets.planning.window)
     window_min = budgets.planning.window / timedelta(minutes=1)
@@ -144,7 +149,9 @@ def plan_window(
             fleet = budgets.shared_ip.fleet_per_second * 60 * window_min
             per = budgets.shared_ip.per_egress
             n = max(1, math.ceil(fleet / max(per * window_min, 1)))
-            chosen = _fewest(egresses, provider, n)
+            wanted = (shared_ip_candidates or {}).get(provider, set())
+            pool = [e for e in egresses if e.address in wanted] or egresses
+            chosen = _fewest(pool, provider, n)
             caps = capacities(chosen, per, budgets)
             scale = min(1.0, fleet / max(sum(caps.values()), 1e-9))
             caps = {e: c * scale for e, c in caps.items()}
@@ -288,14 +295,31 @@ class Planner:
                 )
             }
             demand: dict[tuple[str, str], int] = defaultdict(int)
+            shared_envs: dict[str, set[str]] = defaultdict(set)
             for r in await self._rows(
                 conn,
-                "SELECT provider, class, sum(due)::int AS due FROM {e}.demand "
-                "WHERE updated_at > now() - %s GROUP BY provider, class",
+                "SELECT env, provider, class, sum(due)::int AS due FROM {e}.demand "
+                "WHERE updated_at > now() - %s GROUP BY env, provider, class",
                 (budgets.planning.window * 5,),
             ):
                 demand[(r["provider"], r["class"])] += r["due"]
-            allocations = plan_window(egresses, per_egress, demand, budgets)
+                if r["due"] > 0 and r["provider"].startswith(SHARED_IP_PREFIX):
+                    shared_envs[r["provider"]].add(r["env"])
+            # Egresses in use per environment: those holding a live target lease. A shared
+            # IP's tokens go to egresses whose environment has demand for it.
+            in_use: dict[str, set[str]] = defaultdict(set)
+            if shared_envs:
+                egress_col = "egress" if proxies else "host(egress)"
+                for r in await self._rows(
+                    conn,
+                    f"SELECT DISTINCT env, {egress_col} AS egress FROM {{e}}.target_leases "
+                    "WHERE expires_at > now() AND revoked_at IS NULL",
+                ):
+                    in_use[r["env"]].add(r["egress"])
+            candidates = {
+                p: set().union(*(in_use[env] for env in envs)) for p, envs in shared_envs.items()
+            }
+            allocations = plan_window(egresses, per_egress, demand, budgets, candidates)
             if proxies:
                 exits = [
                     EgressRow(r["address"], r["subnet"], r["asn"])
