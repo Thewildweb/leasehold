@@ -37,6 +37,10 @@ from leasehold.keys import InvalidKey, normalize_domain
 DOMAIN = "domain"
 IP = "ip"
 KINDS = (DOMAIN, IP)
+# Route kinds reached through a vendor's proxy (leasehold.egress.proxies) rather than a
+# registry exit: the username is the vendor's, the endpoint must be pinned, and the
+# context's bytes are capped (``Limits.proxy_bytes``).
+PROXY_KINDS = ("isp", "residential", "mobile")
 
 _LABEL = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$")
 
@@ -110,11 +114,15 @@ class Limits:
     third_party_tunnels: int = 200
     third_party_bytes: int = 30 * 2**20
     page_timeout: float = 60.0  # seconds after page_start
+    # All bytes of a context on a proxy route (PROXY_KINDS), both ways: paid traffic.
+    # Past it, open tunnels end and new ones are refused (``proxy_bytes``).
+    proxy_bytes: int = 10 * 2**20
 
     _KEYS = {
         "third_party_tunnels": int,
         "third_party_bytes": int,
         "page_timeout_s": float,
+        "proxy_bytes": int,
     }
 
     def merged(self, d: dict | None) -> Limits:
@@ -136,6 +144,7 @@ class Limits:
             third_party_tunnels=values.get("third_party_tunnels", self.third_party_tunnels),
             third_party_bytes=values.get("third_party_bytes", self.third_party_bytes),
             page_timeout=values.get("page_timeout", self.page_timeout),
+            proxy_bytes=values.get("proxy_bytes", self.proxy_bytes),
         )
 
     def json(self) -> dict:
@@ -143,6 +152,7 @@ class Limits:
             "third_party_tunnels": self.third_party_tunnels,
             "third_party_bytes": self.third_party_bytes,
             "page_timeout_s": self.page_timeout,
+            "proxy_bytes": self.proxy_bytes,
         }
 
 
@@ -237,10 +247,16 @@ class Hosts:
         return "third"
 
 
-def parse_route(d: object, lease_id: str) -> tuple[Route, float | None]:
+def parse_route(
+    d: object, lease_id: str, proxy_hosts: dict[str, tuple[str, ...]] | None = None
+) -> tuple[Route, float | None]:
     """The route a context reaches its exit by, and when its token expires (unix
-    seconds, None if the route doesn't say). The exit's credentials are the lease id and
-    the exit token, so the route must be for this lease."""
+    seconds, None if the route doesn't say).
+
+    A registry exit's credentials are the lease id and the exit token, so the route must
+    be for this lease. A proxy route (kind in ``PROXY_KINDS``) carries the vendor's
+    username and password; its endpoint host must be one of ``proxy_hosts`` (pinned to
+    addresses outside the gateway: it resolves no names)."""
     if not isinstance(d, dict):
         raise ControlError("route must be an object")
     try:
@@ -252,10 +268,16 @@ def parse_route(d: object, lease_id: str) -> tuple[Route, float | None]:
         raise ControlError("the exit is reached over http (CONNECT)")
     if not p.host or not 0 < p.port < 65536:
         raise ControlError("route has no exit endpoint")
-    if p.username != lease_id:
-        raise ControlError("route is for another lease")
-    if not p.password:
-        raise ControlError("route has no exit token")
+    if route.kind in PROXY_KINDS:
+        if not (proxy_hosts or {}).get(p.host):
+            raise ControlError(f"proxy endpoint {p.host} is not pinned")
+        if not p.username or not p.password:
+            raise ControlError("proxy route has no credentials")
+    else:
+        if p.username != lease_id:
+            raise ControlError("route is for another lease")
+        if not p.password:
+            raise ControlError("route has no exit token")
     expires = None
     if d.get("expires_at"):
         try:
@@ -291,6 +313,12 @@ class Context:
     def page_open(self, now: float) -> bool:
         return self.page_deadline is not None and now < self.page_deadline
 
+    @property
+    def byte_cap(self) -> int | None:
+        """All bytes this context may relay: ``limits.proxy_bytes`` on a proxy route,
+        None (no cap) through a registry exit."""
+        return self.limits.proxy_bytes if self.route.kind in PROXY_KINDS else None
+
     def admit(
         self,
         host: str,
@@ -312,6 +340,9 @@ class Context:
             raise Refusal(403, "port")
         if self.route_expires is not None and self.route_expires <= wall:
             raise Refusal(403, "route_expired")
+        cap = self.byte_cap
+        if cap is not None and self.bytes_up + self.bytes_down >= cap:
+            raise Refusal(403, "proxy_bytes")
         if is_ip(host):
             addr = ipaddress.ip_address(host)
             if addr.version != 4:

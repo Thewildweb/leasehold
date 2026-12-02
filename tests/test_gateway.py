@@ -28,7 +28,7 @@ from leasehold.gateway.policy import (
     parse_route,
     registrable,
 )
-from leasehold.gateway.server import Gateway, GatewaySettings, parse_head
+from leasehold.gateway.server import Gateway, GatewaySettings, load_proxy_hosts, parse_head
 
 MASTER = bytes(range(32))
 EGRESS = "127.0.0.2"
@@ -952,3 +952,136 @@ def test_ambiguous_heads_are_refused(head):
 def test_a_plain_head_still_parses():
     req = parse_head(b"GET http://a.nl/x?q=1 HTTP/1.1\r\nHost: a.nl\r\nContent-Length: 0\r\n\r\n")
     assert (req.host, req.port, req.path) == ("a.nl", 80, "/x?q=1")
+
+
+# --- proxy routes (isp, residential): the vendor's credentials, pinned endpoints, a byte cap
+
+
+VENDOR = ("user-cc-nl-session-1", "vendor-secret")
+
+
+def _proxy_route(port=1, host="proxy.vendor.test", kind="residential") -> dict:
+    return {
+        "egress": "pool:resi-nl",
+        "kind": kind,
+        "account": "resi",
+        "pool": "resi-nl",
+        "proxy": {
+            "scheme": "http",
+            "host": host,
+            "port": port,
+            "username": VENDOR[0],
+            "password": VENDOR[1],
+        },  # fmt: skip
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+    }
+
+
+def test_a_proxy_route_needs_a_pinned_endpoint_not_the_lease_id():
+    pinned = {"proxy.vendor.test": ("127.0.0.1",)}
+    route, _ = parse_route(_proxy_route(), LEASE, pinned)
+    assert route.kind == "residential" and route.proxy.username == VENDOR[0]
+    with pytest.raises(ControlError, match="not pinned"):
+        parse_route(_proxy_route(), LEASE)
+    with pytest.raises(ControlError, match="not pinned"):
+        parse_route(_proxy_route(host="elsewhere.test"), LEASE, pinned)
+    bare = _proxy_route()
+    bare["proxy"]["password"] = ""
+    with pytest.raises(ControlError, match="credentials"):
+        parse_route(bare, LEASE, pinned)
+    # A datacenter route still has to be for this lease.
+    with pytest.raises(ControlError, match="another lease"):
+        parse_route({**_proxy_route(), "kind": "datacenter"}, LEASE, pinned)
+
+
+def test_pinned_hosts_file_must_belong_to_its_owner_and_no_one_else_may_write(tmp_path):
+    p = tmp_path / "proxy-hosts.json"
+    p.write_text(json.dumps({"proxy.vendor.test": ["192.0.2.10", "192.0.2.11"]}))
+    os.chmod(p, 0o644)
+    uid = os.getuid()
+    assert load_proxy_hosts(str(p), owner=uid) == {
+        "proxy.vendor.test": ("192.0.2.10", "192.0.2.11")
+    }
+    with pytest.raises(ValueError, match="belong"):
+        load_proxy_hosts(str(p), owner=uid + 1)
+    os.chmod(p, 0o666)
+    with pytest.raises(ValueError, match="belong"):
+        load_proxy_hosts(str(p), owner=uid)
+    os.chmod(p, 0o644)
+    p.write_text(json.dumps({"proxy.vendor.test": ["not-an-ip"]}))
+    with pytest.raises(ValueError):
+        load_proxy_hosts(str(p), owner=uid)
+
+
+class _VendorProxy:
+    """A CONNECT proxy that wants the vendor's Basic credentials and connects anywhere
+    on 127.0.0.1 (the test's echo server)."""
+
+    def __init__(self):
+        self.auth: list[str] = []
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def _serve(self, r, w):
+        head = (await r.readuntil(b"\r\n\r\n")).decode()
+        line, *headers = head.split("\r\n")
+        auth = next((h.split(" ", 2)[2] for h in headers
+                     if h.lower().startswith("proxy-authorization:")), "")  # fmt: skip
+        self.auth.append(base64.b64decode(auth).decode() if auth else "")
+        if self.auth[-1] != f"{VENDOR[0]}:{VENDOR[1]}":
+            w.write(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            await w.drain()
+            w.close()
+            return
+        port = int(line.split(" ")[1].rpartition(":")[2])
+        ur, uw = await asyncio.open_connection("127.0.0.1", port)
+        w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await w.drain()
+
+        async def pipe(a, b):
+            try:
+                while data := await a.read(65536):
+                    b.write(data)
+                    await b.drain()
+            except ConnectionError:
+                pass
+            b.close()
+
+        await asyncio.gather(pipe(r, uw), pipe(ur, w))
+
+
+def test_a_proxy_route_tunnels_through_the_vendor_with_its_credentials_and_a_byte_cap(tmp_path):
+    async def body(s: Stack):
+        vendor = await _VendorProxy().start()
+        s.gw.s.proxy_hosts = {"proxy.vendor.test": ("127.0.0.1",)}
+        try:
+            await s.open(route=_proxy_route(port=vendor.port), limits={"proxy_bytes": 6000})
+            status, r, w = await s.connect("www.example.nl")
+            assert status.startswith(b"HTTP/1.1 200"), status
+            w.write(b"x" * 5000)
+            await w.drain()
+            got = await asyncio.wait_for(r.read(65536), 5)
+            while len(got) < 1000:
+                more = await asyncio.wait_for(r.read(65536), 5)
+                if not more:
+                    break
+                got += more
+            w.close()
+            await asyncio.sleep(0.1)
+            # The cap is used up (5000 up + 1000 down): the next tunnel is refused.
+            status2, _, w2 = await s.connect("www.example.nl")
+            w2.close()
+            st = (await s.ctl({"op": "stats", "ctx": "ctx-1"}))["contexts"]["ctx-1"]
+            return vendor.auth, len(got), status2, st
+        finally:
+            vendor.server.close()
+
+    auth, down, status2, st = run(tmp_path, body)
+    assert auth[0] == f"{VENDOR[0]}:{VENDOR[1]}"
+    assert down == 1000 and st["bytes"] == 6000
+    assert status2.startswith(b"HTTP/1.1 403") and _header(status2, "X-Leasehold-Refused") == (
+        "proxy_bytes"
+    )
