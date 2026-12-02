@@ -94,3 +94,36 @@ def test_shared_ip_fleet_cap_on_few_egresses():
 
 def test_no_egresses():
     assert plan_window([], {"example-cdn": 30}, {}, budgets()) == []
+
+
+def shared_egresses(allocs, provider):
+    return {a.egress for a in allocs if a.provider == provider}
+
+
+def test_shared_ip_picks_from_egresses_in_use():
+    demand = {("ip:203.0.113.9", "normal"): 10_000}
+    in_use = {"192.0.2.3", "192.0.2.7"}
+    allocs = plan_window(EGRESSES, {}, demand, budgets(), {"ip:203.0.113.9": in_use})
+    # Only two candidates: n (4) is cut to them, 30 a minute each, under the fleet cap.
+    assert shared_egresses(allocs, "ip:203.0.113.9") == in_use
+    assert by(allocs, provider="ip:203.0.113.9") == 60
+
+
+def test_shared_ip_falls_back_to_all_egresses():
+    demand = {("ip:203.0.113.9", "normal"): 10_000}
+    default = plan_window(EGRESSES, {}, demand, budgets())
+    # No candidates, or none among the active egresses: as without the mapping.
+    for candidates in ({}, {"ip:203.0.113.9": set()}, {"ip:203.0.113.9": {"192.0.2.99"}}):
+        assert plan_window(EGRESSES, {}, demand, budgets(), candidates) == default
+
+
+def test_shared_ips_spread_over_egresses_in_use():
+    in_use = {e.address for e in EGRESSES[:8]}
+    providers = [f"ip:203.0.113.{i}" for i in range(1, 9)]
+    demand = {(p, "normal"): 10_000 for p in providers}
+    allocs = plan_window(EGRESSES, {}, demand, budgets(), dict.fromkeys(providers, in_use))
+    chosen = [frozenset(shared_egresses(allocs, p)) for p in providers]
+    assert all(c <= in_use and len(c) == 4 for c in chosen)
+    # Hash ordering: different shared IPs don't all land on the same egresses.
+    assert len(set(chosen)) > 1
+    assert set().union(*chosen) - next(iter(chosen))

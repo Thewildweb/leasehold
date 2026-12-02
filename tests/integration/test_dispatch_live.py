@@ -15,7 +15,7 @@ from psycopg import AsyncConnection, sql
 from leasehold.egress import config
 from leasehold.egress import schema as egress_schema
 from leasehold.egress.dispatch import Cooling, Dispatcher, EgressRefused
-from leasehold.egress.planner import Planner, publish_demand
+from leasehold.egress.planner import EgressRow, Planner, _fewest, publish_demand
 from leasehold.frontier import schema
 from leasehold.frontier.store import Frontier, UpsertItem
 from leasehold.spec import ServiceSpec
@@ -521,6 +521,36 @@ def test_demand_shapes_the_plan(setup):
                               {"sites.fetch": "critical"}))  # fmt: skip
     assert len(g.tasks) == 30
     assert all(used == tok for _, tok, used in tokens(eg))
+
+
+def test_shared_ip_planned_on_egresses_in_use_by_its_env(setup):
+    (env, other), eg = setup
+    ip = "ip:203.0.113.9"
+    egress_sql(eg, "INSERT INTO {e}.settings (name, value) VALUES ('shared_ip', %s) "
+                   "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+               ('{"min_domains": 2, "per_egress": 30, "fleet_per_second": 0.5}',))  # fmt: skip
+    # One egress per window (30 a minute); by hash alone the shared IP would go to
+    # `first`. `env` has demand and a live lease on `last`; `other` holds `first` but
+    # has no demand for the shared IP.
+    active = [EgressRow(a, "192.0.2.0/24", 64500) for a in ("192.0.2.1", "192.0.2.2", "192.0.2.4")]
+    first, *_, last = (e.address for e in _fewest(active, ip, 3))
+    for i, (e, holder_env) in enumerate([(last, env), (first, other)]):
+        egress_sql(eg, "INSERT INTO {e}.target_leases (target, egress, holder, env, lease_id, "
+                       "interval_ms, duration_ms, cap, granted, expires_at) "
+                       "VALUES (%s, %s, 'w', %s, gen_random_uuid(), 1000, 30000, 1, 1, "
+                       "now() + interval '5 minutes')",
+                   (f"t{i}.example", e, holder_env))  # fmt: skip
+    egress_sql(eg, "INSERT INTO {e}.demand (env, provider, class, due) "
+                   "VALUES (%s, %s, 'bulk', 100)", (env, ip))  # fmt: skip
+    egress_sql(eg, "DELETE FROM {e}.allocations")
+    plan_now(eg)
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        rows = conn.execute(
+            sql.SQL("SELECT egress::text, sum(tokens)::int FROM {}.allocations "
+                    "WHERE provider = %s GROUP BY 1").format(sql.Identifier(eg)),
+            (ip,),
+        ).fetchall()  # fmt: skip
+    assert rows == [(last, 30)]
 
 
 def test_api_plans_the_next_window_and_publishes_demand(api):
