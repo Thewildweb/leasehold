@@ -323,6 +323,40 @@ allocation directory (`$NOMAD_ALLOC_DIR`). Bridge mode needs the CNI plugins on 
 Nomad clients, and the Docker plugin must allow `NET_ADMIN` (`allow_caps`) and each
 runtime used (`allow_runtimes`).
 
+## GPU components
+
+A component that needs GPUs declares `gpu`. Its job goes to the environment's GPU node
+pool (`jobs.gpu_node_pool`; an environment without one leaves the component out) and
+asks Nomad's NVIDIA device plugin for `nvidia/gpu` devices:
+
+```yaml
+components:
+  lane:
+    kind: api
+    node_class: gpu
+    count: { min: 1, max: 1 }
+    resources: { cpu: 2000, memory: 8192 }
+    gpu:
+      count: 1
+      class: lane                  # lane (preemptible) | claim
+      model: NVIDIA GeForce RTX 3060   # optional: only this GPU model
+      min_memory: 11G              # optional
+      volumes: { models: /models } # Nomad host volumes, mounted read only
+      startup_grace: 3m            # loading a model before health checks count
+      service_tags: [model=example-7b]   # extra tags on the Nomad service
+```
+
+The class sets the job priority: `lane` 30, `claim` 85. Nomad preempts a lower priority
+only at a difference of 10 or more, so a claim stops a lane on the GPUs it needs, and
+claims don't preempt each other. The task runs in the Docker `nvidia` runtime (the
+Docker plugin must allow it, `allow_runtimes`) and sees only its GPUs.
+
+`leasehold gpu hold` reserves GPUs for work outside Nomad: a batch job at priority 90
+that sleeps for its TTL (default 8h, at most 7d). It preempts lanes and waits for
+claims. It prints the held GPUs' UUIDs (`CUDA_VISIBLE_DEVICES=...`); `leasehold gpu
+release <id>` ends it early, and `leasehold gpu ls` lists every allocation on the GPU
+nodes with its class, owner, GPUs and runtime.
+
 ## License
 
 TBD

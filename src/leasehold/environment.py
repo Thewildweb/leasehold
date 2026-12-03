@@ -36,6 +36,8 @@ secrets; it never holds a secret itself::
       node_classes: {services: processing}  # optional: spec node class -> class used here
       archive_image: ghcr.io/example/leasehold-archive:<sha>  # needed for archive sinks
       snapshot_image: ghcr.io/example/leasehold-base:<sha>  # needed for snapshot loaders
+      gpu_node_pool: gpu                # optional: GPU machines; unset: no GPU components
+      hold_image: ghcr.io/example/leasehold-base:<sha>  # gpu holds (default: snapshot_image)
     snapshots:                          # optional: when snapshot loaders may load
       window: {start: "05:00", end: "09:00", timezone: Europe/Amsterdam, skip_first_sunday: true}
       busy_query: SELECT count() FROM ops.heavy_jobs WHERE ...  # > 0: don't load now
@@ -181,6 +183,8 @@ class Jobs(_Model):
     agent_volume: str | None = None  # Nomad host volume with the egress agents' sockets
     archive_image: str | None = None  # image the archive sinks run (leasehold's archive target)
     snapshot_image: str | None = None  # image the snapshot loaders run (leasehold's base image)
+    gpu_node_pool: str | None = None  # Nomad node pool of the GPU machines; unset: no GPU jobs
+    hold_image: str | None = None  # image of `leasehold gpu hold` jobs; default: snapshot_image
 
 
 class Environment(_Model):
