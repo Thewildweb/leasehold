@@ -40,9 +40,13 @@ request is echoed in its answer. Operations (``op``):
 
 - ``open_context``: ``ctx`` (name), ``password`` (16+ characters), ``lease_id``,
   ``target``, ``target_kind`` (``domain`` or ``ip``), ``page_host``, ``route`` (the
-  lease's route dict, ``leasehold.client.Route``; its proxy username must be the lease
-  id), ``limits`` (optional: ``third_party_tunnels``, ``third_party_bytes``,
-  ``page_timeout_s``). A name that is already open is refused;
+  lease's route dict, ``leasehold.client.Route``; through a registry exit its proxy
+  username must be the lease id; a proxy route, kind isp, residential or mobile, carries
+  the vendor's credentials and its endpoint must be pinned in
+  ``LEASEHOLD_GATEWAY_PROXY_HOSTS_FILE``), ``limits`` (optional: ``third_party_tunnels``,
+  ``third_party_bytes``, ``page_timeout_s``, ``proxy_bytes``: a proxy route's bytes, both
+  ways, after which its tunnels end and new ones are refused). A name that is already
+  open is refused;
 - ``add_redirect``: ``ctx``, ``host``: a first-party host for an ip target;
 - ``page_start`` / ``page_end``: ``ctx``: the third-party window. ``page_end`` (and the
   page timeout) close the context's third-party tunnels;
@@ -87,6 +91,7 @@ from leasehold.exit.server import parse_authority
 from leasehold.gateway import policy
 from leasehold.gateway.policy import (
     KINDS,
+    PROXY_KINDS,
     TLS_RECORD_MAX,
     Context,
     ControlError,
@@ -171,6 +176,8 @@ class GatewaySettings:
     idle_timeout: float = 120.0
     max_connections: int = 1024
     max_pending: int = 256
+    # Proxy endpoint host -> pinned IPv4 addresses (proxy routes, policy.PROXY_KINDS).
+    proxy_hosts: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> GatewaySettings:
@@ -183,7 +190,10 @@ class GatewaySettings:
         (30), ``LEASEHOLD_GATEWAY_PAGE_TIMEOUT`` (60 s),
         ``LEASEHOLD_GATEWAY_FOREIGN_MAX_AGE`` (120 s), ``LEASEHOLD_GATEWAY_IDLE_TIMEOUT``,
         ``LEASEHOLD_GATEWAY_MAX_CONNECTIONS``, ``LEASEHOLD_GATEWAY_METRICS_PORT``,
-        ``LEASEHOLD_GATEWAY_METRICS_HOST`` (default 127.0.0.1)."""
+        ``LEASEHOLD_GATEWAY_METRICS_HOST`` (default 127.0.0.1),
+        ``LEASEHOLD_GATEWAY_PROXY_MB`` (10: a proxy route's bytes per context),
+        ``LEASEHOLD_GATEWAY_PROXY_HOSTS_FILE`` (``load_proxy_hosts``; without it proxy
+        routes are refused)."""
         e = os.environ if environ is None else environ
         required = ("LEASEHOLD_GATEWAY_LISTEN", "LEASEHOLD_GATEWAY_CONTROL")
         missing = [k for k in required if not e.get(k) or e[k].startswith("${")]
@@ -213,7 +223,9 @@ class GatewaySettings:
             ),
             third_party_bytes=int(float(e.get("LEASEHOLD_GATEWAY_THIRD_PARTY_MB") or 30) * 2**20),
             page_timeout=float(e.get("LEASEHOLD_GATEWAY_PAGE_TIMEOUT") or defaults.page_timeout),
+            proxy_bytes=int(float(e.get("LEASEHOLD_GATEWAY_PROXY_MB") or 10) * 2**20),
         )
+        hosts_file = e.get("LEASEHOLD_GATEWAY_PROXY_HOSTS_FILE")
         metrics = e.get("LEASEHOLD_GATEWAY_METRICS_PORT")
         return cls(
             listen_host=host.strip("[]"),
@@ -228,7 +240,28 @@ class GatewaySettings:
             metrics_port=int(metrics) if metrics else None,
             idle_timeout=float(e.get("LEASEHOLD_GATEWAY_IDLE_TIMEOUT") or 120),
             max_connections=int(e.get("LEASEHOLD_GATEWAY_MAX_CONNECTIONS") or 1024),
+            proxy_hosts=load_proxy_hosts(hosts_file) if hosts_file else {},
         )
+
+
+def load_proxy_hosts(path: str, owner: int = 0) -> dict[str, tuple[str, ...]]:
+    """The pinned proxy endpoints: a JSON object, host -> list of IPv4 addresses, written
+    by the group's netfilter task (root), which allows the gateway only those addresses.
+    The file must belong to ``owner`` and be writable by no one else, so no other task of
+    the group can point the gateway (and the vendor's credentials) elsewhere."""
+    st = os.stat(path)
+    if st.st_uid != owner or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ValueError(f"{path}: must belong to uid {owner} and be writable by it only")
+    with open(path) as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected an object of host -> addresses")
+    out: dict[str, tuple[str, ...]] = {}
+    for host, addrs in data.items():
+        if not isinstance(addrs, list) or not addrs:
+            raise ValueError(f"{path}: {host}: expected a list of addresses")
+        out[str(host)] = tuple(str(ipaddress.IPv4Address(a)) for a in addrs)
+    return out
 
 
 def basic_credentials(value: str) -> tuple[str, str] | None:
@@ -494,7 +527,7 @@ class Gateway:
         if kind not in KINDS:
             raise ControlError(f"target_kind must be one of {', '.join(KINDS)}")
         hosts = Hosts.create(kind, self._str(msg, "target"), self._str(msg, "page_host"))
-        route, expires = parse_route(msg.get("route"), lease_id)
+        route, expires = parse_route(msg.get("route"), lease_id, self.s.proxy_hosts)
         limits = self.s.limits.merged(msg.get("limits"))
         ctx = Context(name, password, lease_id, route, expires, hosts, limits)
         self.contexts[name] = _Open(ctx)
@@ -543,7 +576,7 @@ class Gateway:
             if not targets:
                 raise ControlError(f"no context for lease {lease_id!r}")
         lease_id = targets[0].ctx.lease_id
-        route, expires = parse_route(msg.get("route"), lease_id)
+        route, expires = parse_route(msg.get("route"), lease_id, self.s.proxy_hosts)
         for o in targets:
             o.ctx.route, o.ctx.route_expires = route, expires
         return {"updated": len(targets)}
@@ -720,11 +753,19 @@ class Gateway:
         return req, o
 
     async def _open_exit(self, ctx: Context, req: Request):
-        """A tunnel to ``req.host:req.port`` through the context's exit."""
+        """A tunnel to ``req.host:req.port`` through the context's exit (or, on a proxy
+        route, the vendor's endpoint at its pinned address: the gateway resolves no
+        names)."""
         p = ctx.route.proxy
+        host = p.host
+        if ctx.route.kind in PROXY_KINDS:
+            pinned = self.s.proxy_hosts.get(p.host)
+            if not pinned:
+                raise Refusal(502, "exit_unreachable")
+            host = pinned[ctx.tunnels % len(pinned)]
         try:
             ur, uw = await asyncio.wait_for(
-                asyncio.open_connection(p.host, p.port, limit=HEAD_LIMIT),
+                asyncio.open_connection(host, p.port, limit=HEAD_LIMIT),
                 self.s.connect_timeout,
             )
         except TimeoutError:
@@ -760,6 +801,13 @@ class Gateway:
         its context's third-party bytes and then ends (False)."""
         ctx = t.ctx
         ok = True
+        cap = ctx.byte_cap
+        if cap is not None:
+            left = cap - ctx.bytes_up - ctx.bytes_down
+            if len(data) > left:
+                data = data[: max(0, left)]
+                t.end("proxy_bytes")
+                ok = False
         if t.third:
             left = ctx.limits.third_party_bytes - ctx.third_party_bytes
             if len(data) > left:
