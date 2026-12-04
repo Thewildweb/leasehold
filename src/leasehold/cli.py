@@ -411,6 +411,7 @@ def _nomad_plan(args: argparse.Namespace):
         clickhouse_url=args.clickhouse_url,
         snapshot_image=args.snapshot_image,
         snapshot_settings=_loader_settings(specs, args.paths, args.env),
+        gpu_node_pool=args.gpu_node_pool,
     )
     try:
         naming.image_ref(args.registry, "x", "x", args.sha)
@@ -427,6 +428,8 @@ def _cmd_nomad_plan(args: argparse.Namespace) -> int:
     if p is None:
         return 1
     print(f"# environment: {p.env}, namespace: {p.namespace}")
+    if p.skipped_gpu:
+        print(f"# no GPU node pool, left out: {', '.join(p.skipped_gpu)}")
     for j in p.jobs:
         task = j.job["TaskGroups"][0]["Tasks"][0]
         r = task["Resources"]
@@ -436,7 +439,9 @@ def _cmd_nomad_plan(args: argparse.Namespace) -> int:
             if j.periodic
             else (f"count {j.count_min}-{j.count_max}")
         )
-        print(f"{j.job_id}  {j.job['Type']}  {count}  cpu {r['CPU']} MHz  memory {mem} MB  "
+        cpu = f"cpu {r['CPU']} MHz" if "CPU" in r else f"cores {r['Cores']}"
+        gpus = "".join(f"  {d['Count']} {d['Name']}" for d in r.get("Devices", []))
+        print(f"{j.job_id}  {j.job['Type']}  {count}  {cpu}  memory {mem} MB{gpus}  "
               f"{task['Config']['image']}")  # fmt: skip
     if args.out:
         out = Path(args.out)
@@ -461,6 +466,7 @@ def _cmd_nomad_apply(args: argparse.Namespace) -> int:
         host_network=args.host_network, clickhouse_url=args.clickhouse_url,
         snapshot_image=args.snapshot_image,
         snapshot_settings=_loader_settings(specs, args.paths, args.env),
+        gpu_node_pool=args.gpu_node_pool,
         only=set(args.only or []) or None, yes=args.yes, prune=args.prune,
     )  # fmt: skip
 
@@ -818,6 +824,7 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             s3_region=e.storage.region if e.storage else "",
             archive_image=e.jobs.archive_image, snapshot_image=e.jobs.snapshot_image,
             snapshot_settings=_loader_settings(specs, args.paths, e.env, e.snapshots),
+            gpu_node_pool=e.jobs.gpu_node_pool,
             only=set(args.job) if args.job else None, **kw,
         ),
     }  # fmt: skip
@@ -885,6 +892,140 @@ def _cmd_schema(args: argparse.Namespace) -> int:
     schema["title"] = "leasehold service.yml"
     print(json.dumps(schema, indent=2))
     return 0
+
+
+# --- gpu ---------------------------------------------------------------------------------------
+
+
+def _gpu_env(args: argparse.Namespace):
+    """(environment, Nomad client, GPU node pool) or None after printing the problem."""
+    from leasehold import environment
+    from leasehold.nomad.apply import Nomad
+
+    try:
+        e = environment.load(args.environment)
+    except environment.EnvironmentFileError as err:
+        print(err, file=sys.stderr)
+        return None
+    if e.nomad is None or e.jobs is None or not e.jobs.gpu_node_pool:
+        print(f"{args.environment}: needs nomad, and jobs.gpu_node_pool", file=sys.stderr)
+        return None
+    token = os.environ.get(e.nomad.token_env)
+    if not token:
+        print(f"set ${e.nomad.token_env} (Nomad ACL token)", file=sys.stderr)
+        return None
+    return e, Nomad(e.nomad.url, token=token), e.jobs.gpu_node_pool
+
+
+def _cmd_gpu_hold(args: argparse.Namespace) -> int:
+    import getpass
+    import time
+
+    from leasehold.nomad import gpu
+    from leasehold.nomad.apply import NomadError
+    from leasehold.types import parse_duration
+
+    loaded = _gpu_env(args)
+    if loaded is None:
+        return 1
+    e, client, pool = loaded
+    image = e.jobs.hold_image or e.jobs.snapshot_image
+    if not image:
+        print(f"{args.environment}: set jobs.hold_image (or jobs.snapshot_image)", file=sys.stderr)
+        return 1
+    try:
+        ttl = parse_duration(args.ttl)
+        wait = parse_duration(args.wait)
+        job = gpu.hold_job(
+            e.env, owner=args.owner or getpass.getuser(), count=args.count, ttl=ttl,
+            pool=pool, image=image, model=args.model, gpu_id=args.gpu_id,
+            purpose=args.purpose or "",
+        )  # fmt: skip
+    except ValueError as err:
+        print(err, file=sys.stderr)
+        return 1
+    job_id, ns = job["ID"], job["Namespace"]
+    try:
+        client.submit(job)
+        print(f"hold {ns}/{job_id}: {args.count} GPU(s) until {job['Meta']['expires_at']}")
+        deadline = time.monotonic() + wait.total_seconds()
+        told = False
+        while True:
+            allocs = [a for a in client.job_allocations(job_id, ns)
+                      if a.get("ClientStatus") in ("pending", "running")]  # fmt: skip
+            if allocs:
+                alloc = client.allocation(allocs[0]["ID"]) or {}
+                node = client.node(alloc.get("NodeID", "")) or {}
+                gpus = gpu.node_gpus(node)
+                ids = gpu.alloc_gpu_ids(alloc)
+                print(f"held on {node.get('Name', '?')}:")
+                for i in ids:
+                    print(f"  {gpus.get(i, i)}")
+                print(f"CUDA_VISIBLE_DEVICES={','.join(ids)}")
+                print(f"release: leasehold gpu release {job_id} -e {args.environment}")
+                return 0
+            if time.monotonic() > deadline:
+                break
+            if not told:
+                print("waiting for free GPUs; in use now:")
+                for line in gpu.format_allocations(gpu.gpu_allocations(client, pool)):
+                    print(f"  {line}")
+                told = True
+            time.sleep(2)
+        print(f"no GPU free within {args.wait}; hold withdrawn", file=sys.stderr)
+        client.purge(job_id, ns)
+        return 1
+    except NomadError as err:
+        print(err, file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+
+
+def _cmd_gpu_ls(args: argparse.Namespace) -> int:
+    from leasehold.nomad import gpu
+    from leasehold.nomad.apply import NomadError
+
+    loaded = _gpu_env(args)
+    if loaded is None:
+        return 1
+    _, client, pool = loaded
+    try:
+        rows = gpu.gpu_allocations(client, pool)
+        for line in gpu.format_allocations(rows):
+            print(line)
+        if not rows:
+            print(f"nothing runs in node pool {pool}")
+        return 0
+    except NomadError as err:
+        print(err, file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+
+
+def _cmd_gpu_release(args: argparse.Namespace) -> int:
+    from leasehold import naming as nm
+    from leasehold.nomad import gpu
+    from leasehold.nomad.apply import NomadError
+
+    loaded = _gpu_env(args)
+    if loaded is None:
+        return 1
+    e, client, _ = loaded
+    ns = nm.nomad_namespace(e.env)
+    try:
+        if not gpu.is_hold(client.job(args.hold_id, ns)):
+            print(f"{ns}/{args.hold_id}: not a GPU hold", file=sys.stderr)
+            return 1
+        client.purge(args.hold_id, ns)
+        print(f"released {ns}/{args.hold_id}")
+        return 0
+    except NomadError as err:
+        print(err, file=sys.stderr)
+        return 1
+    finally:
+        client.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1078,6 +1219,8 @@ def build_parser() -> argparse.ArgumentParser:
         x.add_argument("--host-network", help="Nomad host network for the http port")
         x.add_argument("--clickhouse-url", help="ClickHouse HTTP interface, for planners")
         x.add_argument("--snapshot-image", help="image of the snapshot loaders (with its tag)")
+        x.add_argument("--gpu-node-pool", help="Nomad node pool of the GPU machines; without "
+                       "it, components with `gpu` are left out")  # fmt: skip
 
     nmp = nmsub.add_parser("plan", help="show the jobs for an environment")
     nomad_common(nmp)
@@ -1096,6 +1239,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--only", action="append", metavar="JOB", help="apply only this job; repeatable"
     )
     nma.set_defaults(func=_cmd_nomad_apply)
+
+    gp = sub.add_parser("gpu", help="GPU holds: reserve GPUs for work outside Nomad")
+    gpsub = gp.add_subparsers(dest="gpu_command", required=True)
+
+    def gpu_env(x: argparse.ArgumentParser) -> None:
+        x.add_argument("--environment", "-e", required=True, metavar="FILE",
+                       help="environment file (nomad, jobs.gpu_node_pool)")  # fmt: skip
+
+    gph = gpsub.add_parser("hold", help="hold GPUs until released or the TTL ends")
+    gph.add_argument("count", type=int, nargs="?", default=1, help="number of GPUs (default 1)")
+    gpu_env(gph)
+    gph.add_argument("--ttl", default="8h", help="how long (default 8h, at most 7d)")
+    gph.add_argument("--model", help="only GPUs of this model, e.g. 'NVIDIA GeForce RTX 3060'")
+    gph.add_argument("--gpu-id", help="this GPU (UUID)")
+    gph.add_argument("--owner", help="who holds it (default: the login name)")
+    gph.add_argument("--purpose", help="what it's for, shown by `gpu ls`")
+    gph.add_argument("--wait", default="10m", help="how long to wait for free GPUs (default 10m)")
+    gph.set_defaults(func=_cmd_gpu_hold)
+
+    gpl = gpsub.add_parser("ls", help="what runs on the GPU nodes, with class, owner and GPUs")
+    gpu_env(gpl)
+    gpl.set_defaults(func=_cmd_gpu_ls)
+
+    gpr = gpsub.add_parser("release", help="end a hold now")
+    gpr.add_argument("hold_id", help="the hold's job ID (gpu-hold-...)")
+    gpu_env(gpr)
+    gpr.set_defaults(func=_cmd_gpu_release)
 
     cr = sub.add_parser("credentials", help="per-component credentials (Kafka SCRAM users)")
     crsub = cr.add_subparsers(dest="credentials_command", required=True)

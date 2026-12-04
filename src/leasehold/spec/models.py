@@ -285,6 +285,78 @@ class Sandbox(_RunsAs):
         return self
 
 
+# Nomad job priority per GPU class. Nomad preempts a lower-priority allocation only when
+# the difference is at least 10: holds and claims (5 apart) never preempt each other,
+# and both preempt lanes.
+GPU_PRIORITIES: dict[str, int] = {"lane": 30, "claim": 85, "hold": 90}
+
+_TAG = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:=@,/+-]*$", max_length=200)
+]
+
+
+class Gpu(_Strict):
+    """GPUs for the component, from Nomad's NVIDIA device plugin, on the environment's
+    GPU node pool. ``class`` sets the job priority (``GPU_PRIORITIES``): a ``lane`` (a
+    model served to others) is preempted by a ``claim`` (a run that owns its cards until
+    it ends) and by an ad hoc hold (``leasehold gpu hold``)."""
+
+    count: int = Field(default=1, ge=1, description="Number of GPUs")
+    gpu_class: Literal["lane", "claim"] = Field(
+        alias="class", description="lane: preemptible; claim: holds its GPUs until it ends"
+    )
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Only GPUs of this model (the device's name, e.g. 'NVIDIA GeForce RTX 3060')",
+    )
+    min_memory: Size | None = Field(
+        default=None,
+        description="Only GPUs with at least this much memory, e.g. '15G' (cards report a "
+        "little less than their nominal size)",
+    )
+    volumes: dict[Identifier, str] = Field(
+        default_factory=dict,
+        description="Nomad host volumes mounted read only: volume name -> path in the "
+        "container, e.g. {models: /models}",
+    )
+    startup_grace: Duration = Field(
+        default=timedelta(seconds=60),
+        description="Time to start (e.g. load a model) before failed health checks restart "
+        "the task",
+    )
+    service_tags: list[_TAG] = Field(
+        default_factory=list,
+        description="Extra tags on the component's Nomad service, e.g. what it serves",
+    )
+
+    @property
+    def priority(self) -> int:
+        return GPU_PRIORITIES[self.gpu_class]
+
+    @field_validator("volumes")
+    @classmethod
+    def _mount_paths(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, path in value.items():
+            if not path.startswith("/") or ".." in path.split("/"):
+                raise ValueError(f"volume {name}: {path!r} is not an absolute path without '..'")
+        if len(set(value.values())) != len(value):
+            raise ValueError("two volumes are mounted at the same path")
+        return value
+
+    def device_constraints(self) -> list[dict[str, str]]:
+        """Nomad constraints on the ``nvidia/gpu`` device request."""
+        out = []
+        if self.model:
+            out.append({"LTarget": "${device.model}", "RTarget": self.model, "Operand": "="})
+        if self.min_memory:
+            mib = self.min_memory // (1024 * 1024)
+            out.append(
+                {"LTarget": "${device.attr.memory}", "RTarget": f"{mib} MiB", "Operand": ">="}
+            )
+        return out
+
+
 class _ComponentBase(_Strict):
     node_class: str = Field(min_length=1, description="Nomad node class to run on")
     resources: Resources
@@ -334,6 +406,29 @@ class _ComponentBase(_Strict):
         description="Run as hardened containers in their own network namespace, with "
         "extra tasks (e.g. a browser) and a packet filter",
     )
+    gpu: Gpu | None = Field(
+        default=None,
+        description="GPUs for the component; sets the job priority by its class and "
+        "places it on the environment's GPU node pool",
+    )
+
+    @property
+    def job_priority(self) -> int:
+        """The Nomad job priority: the GPU class's, or ``priority``."""
+        return self.gpu.priority if self.gpu is not None else self.priority
+
+    @model_validator(mode="after")
+    def _gpu_settings(self) -> _ComponentBase:
+        if self.gpu is None:
+            return self
+        if "priority" in self.model_fields_set:
+            raise ValueError("a component with `gpu` gets its priority from gpu.class")
+        if self.sandbox is not None and self.sandbox.runtime:
+            raise ValueError("a component with `gpu` runs in the nvidia runtime; "
+                             "sandbox.runtime can't be set")  # fmt: skip
+        if getattr(self, "kind", None) == "scheduled" and self.gpu.service_tags:
+            raise ValueError("gpu.service_tags: a scheduled component has no Nomad service")
+        return self
 
     def bucket_refs(self, service: str) -> tuple[set[naming.BucketRef], set[naming.BucketRef]]:
         """(read, write) bucket references. Write implies read; it isn't listed twice."""

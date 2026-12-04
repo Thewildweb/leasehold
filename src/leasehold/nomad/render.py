@@ -65,6 +65,12 @@ What each job gets:
   extra tasks; the component's own task keeps the egress agent's socket when it uses it.
 - Scheduled components: a periodic batch job (cron in UTC, no overlapping runs), no
   port, no restarts inside a run; the next firing is the retry.
+- Components with ``gpu``: the job priority of the GPU class (``GPU_PRIORITIES``), the
+  environment's GPU node pool (``Platform.gpu_node_pool``; ``plan`` leaves them out of an
+  environment without one), an ``nvidia/gpu`` device request with the model and memory
+  constraints, the Docker ``nvidia`` runtime, the host volumes mounted read only,
+  ``Meta.gpu_class``, the extra service tags, and ``startup_grace`` as the health check's
+  restart grace (the update's healthy deadline at least that plus a minute).
 
 Counts: the spec gives ``min``/``max``. ``apply`` keeps the running count (clamped to
 that range) so a redeploy doesn't undo scaling; a new job starts at ``min``.
@@ -101,6 +107,7 @@ MANAGED_META = "leasehold_service"
 DRAIN_MARGIN = timedelta(seconds=5)
 AGENT_DIR = "/run/leasehold-agent"
 AGENT_VOLUME = "leasehold-agent"
+GPU_DEVICE = "nvidia/gpu"
 
 
 def agent_socket(env: str) -> str:
@@ -153,6 +160,9 @@ class Platform:
     snapshot_image: str | None = None
     # Loader job ID → its settings (``leasehold.snapshots.plan.loader_settings``).
     snapshot_settings: dict[str, dict] = field(default_factory=dict, hash=False)
+    # Nomad node pool of the GPU machines. Unset: the environment has none, and
+    # components with ``gpu`` are left out of its plan.
+    gpu_node_pool: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +185,8 @@ class NomadPlan:
     env: str
     namespace: str
     jobs: list[JobPlan]
+    # Components with ``gpu`` left out because the environment has no GPU node pool.
+    skipped_gpu: list[str] = field(default_factory=list)
 
 
 AnyComponent = Component | ArchiveComponent | SnapshotLoaderComponent
@@ -367,15 +379,31 @@ def _task(
         config.pop("ports", None)
         config = _hardened(config, sandbox)
 
+    gpu = c.gpu
+    if gpu is not None:
+        config["runtime"] = "nvidia"
+
     task: dict[str, Any] = {}
     if sandbox is not None:
         task["User"] = _user(sandbox.user, sandbox.group)
         if sandbox.tasks:
             task["Leader"] = True  # the other tasks stop when the component's own does
+    mounts = []
     if _uses_agent(spec, c, platform):
-        task["VolumeMounts"] = [
-            {"Volume": AGENT_VOLUME, "Destination": AGENT_DIR, "ReadOnly": False}
+        mounts.append({"Volume": AGENT_VOLUME, "Destination": AGENT_DIR, "ReadOnly": False})
+    if gpu is not None:
+        mounts += [
+            {"Volume": name, "Destination": path, "ReadOnly": True}
+            for name, path in sorted(gpu.volumes.items())
         ]
+    if mounts:
+        task["VolumeMounts"] = mounts
+    resources = _resources(c.resources, sandbox.cores if sandbox else None)
+    if gpu is not None:
+        device: dict[str, Any] = {"Name": GPU_DEVICE, "Count": gpu.count}
+        if gpu.device_constraints():
+            device["Constraints"] = gpu.device_constraints()
+        resources["Devices"] = [device]
 
     return task | {
         "Name": cname,
@@ -383,7 +411,7 @@ def _task(
         "Config": config,
         "Env": _env(spec, cname, c, env, version, platform),
         "Templates": templates,
-        "Resources": _resources(c.resources, sandbox.cores if sandbox else None),
+        "Resources": resources,
         "KillTimeout": _ns(c.kill_timeout),
         "Identities": [
             {
@@ -488,11 +516,16 @@ def _sandbox_tasks(
 
 
 def _service(spec: ServiceSpec, cname: str, env: str) -> dict[str, Any]:
+    gpu = spec.all_components()[cname].gpu
+    grace = gpu.startup_grace if gpu is not None else timedelta(seconds=60)
+    tags = ["leasehold", f"env={env}", f"service={spec.name}", f"component={cname}"]
+    if gpu is not None:
+        tags += [t for t in gpu.service_tags if t not in tags]
     return {
         "Name": naming.nomad_job(spec.name, cname),
         "Provider": "nomad",
         "PortLabel": HTTP_PORT,
-        "Tags": ["leasehold", f"env={env}", f"service={spec.name}", f"component={cname}"],
+        "Tags": tags,
         "Checks": [
             {
                 "Name": "health",
@@ -501,7 +534,7 @@ def _service(spec: ServiceSpec, cname: str, env: str) -> dict[str, Any]:
                 "PortLabel": HTTP_PORT,
                 "Interval": _ns(timedelta(seconds=10)),
                 "Timeout": _ns(timedelta(seconds=3)),
-                "CheckRestart": {"Limit": 3, "Grace": _ns(timedelta(seconds=60))},
+                "CheckRestart": {"Limit": 3, "Grace": _ns(grace)},
             }
         ],
     }
@@ -522,10 +555,18 @@ def render_job(
         )
         # Every task in its own containers, sharing one network namespace (127.0.0.1).
         group["Networks"] = [{"Mode": "bridge"}]
+    volumes: dict[str, Any] = {}
     if _uses_agent(spec, c, platform):
-        group["Volumes"] = {
-            AGENT_VOLUME: {"Name": AGENT_VOLUME, "Type": "host", "Source": platform.agent_volume}
+        volumes[AGENT_VOLUME] = {
+            "Name": AGENT_VOLUME,
+            "Type": "host",
+            "Source": platform.agent_volume,
         }
+    if c.gpu is not None:
+        for name in sorted(c.gpu.volumes):
+            volumes[name] = {"Name": name, "Type": "host", "Source": name, "ReadOnly": True}
+    if volumes:
+        group["Volumes"] = volumes
     if isinstance(c, ArchiveComponent):
         group["EphemeralDisk"] = {"SizeMB": archive_disk_mb(spec, c, platform)}
     elif c.resources.disk:
@@ -544,7 +585,7 @@ def render_job(
         "Name": job_id,
         "Namespace": namespace,
         "Datacenters": ["*"],
-        "Priority": c.priority,
+        "Priority": c.job_priority,
         "Constraints": [{"LTarget": "${node.class}", "RTarget": node_class, "Operand": "="}],
         "Meta": {
             "leasehold_env": env,
@@ -556,6 +597,11 @@ def render_job(
     }
     if platform.node_pool:
         job["NodePool"] = platform.node_pool
+    if c.gpu is not None:
+        if not platform.gpu_node_pool:
+            raise ValueError(f"{spec.name}.{cname} uses GPUs; the environment has no GPU node pool")
+        job["NodePool"] = platform.gpu_node_pool
+        job["Meta"]["gpu_class"] = c.gpu.gpu_class
 
     if isinstance(c, Scheduled | SnapshotLoaderComponent):
         if isinstance(c, Scheduled):
@@ -591,12 +637,15 @@ def render_job(
         "Delay": _ns(timedelta(seconds=15)),
         "Mode": "delay",
     }
+    healthy = timedelta(minutes=3)
+    if c.gpu is not None:
+        healthy = max(healthy, c.gpu.startup_grace + timedelta(minutes=1))
     group["Update"] = {
         "MaxParallel": 1,
         "HealthCheck": "checks",
         "MinHealthyTime": _ns(timedelta(seconds=10)),
-        "HealthyDeadline": _ns(timedelta(minutes=3)),
-        "ProgressDeadline": _ns(timedelta(minutes=10)),
+        "HealthyDeadline": _ns(healthy),
+        "ProgressDeadline": _ns(max(timedelta(minutes=10), healthy + timedelta(minutes=5))),
         "AutoRevert": True,
     }
     return JobPlan(spec.name, cname, job_id, namespace, c.count.min, c.count.max, job)
@@ -627,12 +676,14 @@ def plan(specs: list[ServiceSpec], env: str, version: str, platform: Platform) -
         }
         | platform.topic_partitions,
     )
-    jobs = [
-        render_job(spec, cname, env, version, platform)
-        for spec in sorted(specs, key=lambda s: s.name)
-        for cname in spec.all_components()
-    ]
-    return NomadPlan(env=env, namespace=naming.nomad_namespace(env), jobs=jobs)
+    jobs, skipped = [], []
+    for spec in sorted(specs, key=lambda s: s.name):
+        for cname, c in spec.all_components().items():
+            if c.gpu is not None and not platform.gpu_node_pool:
+                skipped.append(naming.nomad_job(spec.name, cname))
+                continue
+            jobs.append(render_job(spec, cname, env, version, platform))
+    return NomadPlan(env=env, namespace=naming.nomad_namespace(env), jobs=jobs, skipped_gpu=skipped)
 
 
 def with_count(jp: JobPlan, running: int | None) -> JobPlan:

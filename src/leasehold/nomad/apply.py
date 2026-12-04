@@ -103,6 +103,38 @@ class Nomad:
             "DELETE", f"/v1/job/{job_id}", params={"namespace": namespace, "purge": "false"}
         )
 
+    # --- GPU holds (leasehold.nomad.gpu) ---------------------------------------------------
+
+    def submit(self, job: dict[str, Any]) -> dict[str, Any]:
+        """Register a job that isn't compared with a plan first (a new, unique ID)."""
+        return self._call("POST", "/v1/jobs", params={"namespace": job["Namespace"]},
+                          json={"Job": job})  # fmt: skip
+
+    def purge(self, job_id: str, namespace: str) -> dict[str, Any]:
+        return self._call(
+            "DELETE", f"/v1/job/{job_id}", params={"namespace": namespace, "purge": "true"}
+        )
+
+    def job_allocations(self, job_id: str, namespace: str) -> list[dict[str, Any]]:
+        return self._call("GET", f"/v1/job/{job_id}/allocations",
+                          params={"namespace": namespace}) or []  # fmt: skip
+
+    def job_evaluations(self, job_id: str, namespace: str) -> list[dict[str, Any]]:
+        return self._call("GET", f"/v1/job/{job_id}/evaluations",
+                          params={"namespace": namespace}) or []  # fmt: skip
+
+    def pool_nodes(self, pool: str) -> list[dict[str, Any]]:
+        return self._call("GET", f"/v1/node/pool/{pool}/nodes") or []
+
+    def node(self, node_id: str) -> dict[str, Any] | None:
+        return self._call("GET", f"/v1/node/{node_id}")
+
+    def node_allocations(self, node_id: str) -> list[dict[str, Any]]:
+        return self._call("GET", f"/v1/node/{node_id}/allocations") or []
+
+    def allocation(self, alloc_id: str) -> dict[str, Any] | None:
+        return self._call("GET", f"/v1/allocation/{alloc_id}")
+
 
 @dataclass
 class JobChange:

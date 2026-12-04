@@ -375,6 +375,7 @@ def nomad(
     archive_image: str | None = None,
     snapshot_image: str | None = None,
     snapshot_settings: dict[str, dict] | None = None,
+    gpu_node_pool: str | None = None,
     only: set[str] | None = None,
     yes: bool,
     prune: bool,
@@ -400,14 +401,18 @@ def nomad(
         archive_image=archive_image,
         snapshot_image=snapshot_image,
         snapshot_settings=snapshot_settings or {},
+        gpu_node_pool=gpu_node_pool,
     )
     naming.image_ref(registry, "x", "x", sha)  # checks the SHA and registry
     p = lh_nomad.plan(specs, env, sha, platform)
+    if p.skipped_gpu:
+        out(f"skipped  {', '.join(p.skipped_gpu)}: uses GPUs, no GPU node pool in {env}")
     if only:
         unknown = sorted(only - {j.job_id for j in p.jobs})
         if unknown:
             raise ValueError(f"not in the plan: {', '.join(unknown)}")
-        p = type(p)(env=p.env, namespace=p.namespace, jobs=[j for j in p.jobs if j.job_id in only])
+        p = type(p)(env=p.env, namespace=p.namespace, jobs=[j for j in p.jobs if j.job_id in only],
+                    skipped_gpu=p.skipped_gpu)  # fmt: skip
     client = na.Nomad(url, token=token)
     try:
         d = na.diff(client, p, sorted({j.service for j in p.jobs} | {s.name for s in specs}))
