@@ -330,3 +330,26 @@ def test_scheduled_has_no_producer_without_produces():
 def test_base_image_files_exist():
     root = Path(__file__).parent.parent
     assert (root / "images" / "base" / "Dockerfile").exists()
+
+
+def test_scheduled_emit_settles_deliveries(monkeypatch):
+    import uuid
+
+    from leasehold.runtime import scheduled
+    from leasehold.runtime.events import Delivery
+
+    class Ctx:
+        cfg = log = client = stopping = None
+
+        def emit(self, topic, payload, **kw):
+            d = Delivery(uuid.uuid4(), topic)
+            d._set(None)
+            return d
+
+    monkeypatch.setattr(scheduled, "SETTLE_EVERY", 3)
+    run = scheduled._RunContext(Ctx())
+    for i in range(7):
+        run.emit("results", {"i": i})
+    assert (run.events, len(run.deliveries)) == (7, 1)
+    run.settle()
+    assert run.deliveries == []

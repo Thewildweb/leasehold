@@ -39,6 +39,10 @@ class RunTimeout(Exception):
     pass
 
 
+# Delivery handles a scheduled run keeps before it waits for them (bounded memory).
+SETTLE_EVERY = 10_000
+
+
 class _RunContext:
     def __init__(self, ctx: Context, clickhouse=None):
         self._ctx = ctx
@@ -46,7 +50,8 @@ class _RunContext:
         self.log = ctx.log
         self.client = ctx.client
         self.stopping = ctx.stopping
-        self.deliveries = []
+        self.deliveries = []  # not yet confirmed; settled every SETTLE_EVERY emits
+        self.events = 0
         self._clickhouse = clickhouse
 
     def _reads(self) -> list[str]:
@@ -85,7 +90,17 @@ class _RunContext:
     def emit(self, topic, payload, **kw):
         d = self._ctx.emit(topic, payload, **kw)
         self.deliveries.append(d)
+        self.events += 1
+        if len(self.deliveries) >= SETTLE_EVERY:
+            self.settle()
         return d.event_id
+
+    def settle(self) -> None:
+        """Wait for the outstanding deliveries and forget them, so a run that emits millions
+        of events holds at most SETTLE_EVERY delivery handles."""
+        for d in self.deliveries:
+            d.wait(120)
+        self.deliveries.clear()
 
     def upsert(self, *a, **kw):
         return self._ctx.upsert(*a, **kw)
@@ -107,13 +122,12 @@ def run_scheduled(fn: Callable[[Any], Any], *, ctx: Context | None = None, click
     t0 = time.monotonic()
     try:
         result = fn(run)
-        for d in run.deliveries:
-            d.wait(120)
+        run.settle()
         if timeout:
             signal.setitimer(signal.ITIMER_REAL, 0)
         fields = {
             "duration_s": round(time.monotonic() - t0, 2),
-            "events": len(run.deliveries),
+            "events": run.events,
             **resources.summary(),
         }
         if isinstance(result, dict):
