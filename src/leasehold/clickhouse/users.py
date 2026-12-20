@@ -62,11 +62,15 @@ class PlannerUser:
 
 
 def plan(
-    specs: list[ServiceSpec], env: str, reads_from: dict[str, str] | None = None
+    specs: list[ServiceSpec],
+    env: str,
+    reads_from: dict[str, str] | None = None,
+    known: list[ServiceSpec] | None = None,
 ) -> list[PlannerUser]:
-    """``reads_from``: service -> environment whose tables readers of it are granted."""
+    """``reads_from``: service -> environment whose tables readers of it are granted.
+    ``known``: every service, to look up what ``specs`` read (default: ``specs``)."""
     reads_from = reads_from or {}
-    databases = {s.name: s.clickhouse.database for s in specs if s.clickhouse}
+    databases = {s.name: s.clickhouse.database for s in known or specs if s.clickhouse}
     out = []
     for spec in specs:
         for cname, reads in spec.clickhouse_readers().items():

@@ -62,8 +62,17 @@ def kafka(
     return r
 
 
-def frontier(out: Out, specs: list[ServiceSpec], env: str, *, dsn: str, yes: bool) -> Result:
-    """Schema migrations, then the task types."""
+def frontier(
+    out: Out,
+    specs: list[ServiceSpec],
+    env: str,
+    *,
+    dsn: str,
+    yes: bool,
+    partial: bool = False,
+) -> Result:
+    """Schema migrations, then the task types. ``partial``: ``specs`` aren't all services;
+    other services' task types are left alone and the schema isn't migrated."""
     import psycopg
 
     from leasehold.frontier import schema
@@ -71,6 +80,11 @@ def frontier(out: Out, specs: list[ServiceSpec], env: str, *, dsn: str, yes: boo
     with psycopg.connect(dsn, autocommit=True) as conn:
         version = schema.current_version(conn, env)
         pending = [v for v, _ in schema.MIGRATIONS if v > version]
+        if pending and partial:
+            raise ValueError(
+                f"{schema.schema_name(env)} needs migrating (version {version} → "
+                f"{pending[-1]}); apply the frontier step for all services first"
+            )
         r = Result(changes=len(pending))
         if pending:
             out(f"migrate  {schema.schema_name(env)}: version {version} → {pending[-1]}")
@@ -79,7 +93,7 @@ def frontier(out: Out, specs: list[ServiceSpec], env: str, *, dsn: str, yes: boo
                 return r
             schema.migrate(conn, env)
             r.applied = True
-        d = schema.diff_task_types(conn, env, specs)
+        d = schema.diff_task_types(conn, env, specs, partial=partial)
         for w in d.warnings:
             out(f"warning  {w}")
         for c in d.changes:
@@ -149,15 +163,17 @@ def storage(
     nomad_url: str,
     nomad_token: str | None,
     rotate: bool = False,
+    known: list[ServiceSpec] | None = None,
     yes: bool,
     prune: bool,
 ) -> Result:
-    """Buckets (lifecycle, versioning), a user and policy per component, its keys in Nomad."""
+    """Buckets (lifecycle, versioning), a user and policy per component, its keys in Nomad.
+    ``known``: every service, when ``specs`` are only some of them."""
     from leasehold import storage as lh_storage
     from leasehold.nomad.apply import Nomad
     from leasehold.storage import apply as sa
 
-    p = lh_storage.plan(specs, env)
+    p = lh_storage.plan(specs, env, known)
     st = sa.Storage.connect(endpoint, access_key, secret_key, region)
     nomad = Nomad(nomad_url, token=nomad_token)
     try:
@@ -201,6 +217,7 @@ def clickhouse(
     reads_from: dict[str, str] | None = None,
     clickhouse_endpoint: str | None = None,
     busy_tables: tuple[str, ...] = (),
+    known: list[ServiceSpec] | None = None,
     yes: bool,
     prune: bool,
 ) -> Result:
@@ -208,7 +225,7 @@ def clickhouse(
 
     ``clickhouse_endpoint``: object storage as ClickHouse reaches it (snapshot datasets'
     named collections). ``busy_tables``: what the environment's busy query reads,
-    granted to snapshot loaders.
+    granted to snapshot loaders. ``known``: every service, when ``services`` are only some.
 
     ``assume_passwords``: sink principals the credentials step will give a password;
     only used in a dry run, so the plan shows what the real run will do.
@@ -254,7 +271,7 @@ def clickhouse(
             out(f"derived  {c}")
         prunable = [n for n, e in d.stale if e in ("MaterializedView", "Kafka")]
 
-        planner_users = lh_users.plan([s for s, _ in services], env, reads_from)
+        planner_users = lh_users.plan([s for s, _ in services], env, reads_from, known)
         ud = lh_users.diff(ch, nomad, planner_users, env, sorted(s.name for s, _ in services))
         if ud.profile_missing:
             out(f"create   settings profile {lh_users.PROFILE}")
@@ -324,15 +341,19 @@ def grafana(
     prometheus_uid: str,
     clickhouse_uid: str,
     only: set[str] | None = None,
+    partial: bool = False,
     yes: bool,
     prune: bool,
 ) -> Result:
-    """``services``: each spec with its dashboard files. ``only``: dashboard UIDs."""
+    """``services``: each spec with its dashboard files. ``only``: dashboard UIDs. ``partial``:
+    ``services`` aren't all services; what belongs to the whole environment is left alone."""
     from leasehold import grafana as lh_grafana
     from leasehold.grafana import apply as ga
 
     ds = lh_grafana.Datasources(prometheus=prometheus_uid, clickhouse=clickhouse_uid)
     p = lh_grafana.plan(services, env, ds)
+    if partial:
+        p = ga.without_shared(p)
     if only:
         unknown = sorted(only - {d.uid for d in p.dashboards})
         if unknown:
@@ -342,13 +363,13 @@ def grafana(
     d = ga.diff(g, p)
     for w in d.warnings:
         out(f"warning  {w}")
-    for c in [] if only else d.stale:
+    for c in [] if only or partial else d.stale:
         _stale(out, str(c), prune, "deletes")
     for c in d.changes:
         out(str(c))
-    r = Result(changes=len(d.changes) + (len(d.stale) if prune and not only else 0))
+    r = Result(changes=len(d.changes) + (len(d.stale) if prune and not (only or partial) else 0))
     if yes and r.changes:
-        ga.apply(g, d, prune=prune and not only)
+        ga.apply(g, d, prune=prune and not (only or partial))
         r.applied = True
     return r
 
@@ -377,11 +398,13 @@ def nomad(
     snapshot_settings: dict[str, dict] | None = None,
     gpu_node_pool: str | None = None,
     only: set[str] | None = None,
+    known: list[ServiceSpec] | None = None,
     yes: bool,
     prune: bool,
 ) -> Result:
     """``snapshot_settings``: loader job ID → its settings
-    (``leasehold.snapshots.plan.loader_settings``)."""
+    (``leasehold.snapshots.plan.loader_settings``). ``known``: every service, when ``specs``
+    are only some of them."""
     from leasehold import naming
     from leasehold import nomad as lh_nomad
     from leasehold.nomad import apply as na
@@ -404,7 +427,7 @@ def nomad(
         gpu_node_pool=gpu_node_pool,
     )
     naming.image_ref(registry, "x", "x", sha)  # checks the SHA and registry
-    p = lh_nomad.plan(specs, env, sha, platform)
+    p = lh_nomad.plan(specs, env, sha, platform, known)
     if p.skipped_gpu:
         out(f"skipped  {', '.join(p.skipped_gpu)}: uses GPUs, no GPU node pool in {env}")
     if only:

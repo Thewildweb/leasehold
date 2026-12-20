@@ -8,6 +8,13 @@ import pytest
 
 from leasehold import environment, steps
 from leasehold.cli import main
+from leasehold.clickhouse import users
+from leasehold.grafana import apply as grafana_apply
+from leasehold.grafana import plan as grafana_plan
+from leasehold.nomad import Platform
+from leasehold.nomad import plan as nomad_plan
+from leasehold.spec import ServiceSpec, load_spec
+from leasehold.storage import plan as storage_plan
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SECRETS = {
@@ -227,3 +234,112 @@ def test_environment_reads_from_reaches_clickhouse_and_nomad(tmp_path, secrets, 
 
     p.write_text(FULL + "reads_from: {certwatch: Prod!}\n")
     assert main(["apply", str(FIXTURES), "-e", str(p), "--sha", "abc1234"]) != 0
+
+
+# --- --service --------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def seen(monkeypatch):
+    """Replace every step; record the names of the services it plans, and its keywords."""
+    calls: dict[str, tuple[list[str], dict]] = {}
+
+    def make(name):
+        def step(out, specs, *args, **kw):
+            pairs = name in ("grafana", "clickhouse")  # (spec, extra)
+            calls[name] = ([(s[0] if pairs else s).name for s in specs], kw)
+            return steps.Result()
+
+        return step
+
+    for name in steps.ORDER:
+        monkeypatch.setattr(steps, name, make(name))
+    return calls
+
+
+def test_service_plans_only_the_named_services(envfile, secrets, seen, capsys):
+    assert _run(envfile, "--service", "resolver") == 0
+    assert {n: names for n, (names, _) in seen.items()} == {n: ["resolver"] for n in steps.ORDER}
+    for name in ("storage", "clickhouse", "nomad"):  # they look things up in every service
+        assert {s.name for s in seen[name][1]["known"]} == {"certwatch", "resolver"}
+    assert seen["frontier"][1]["partial"] is True and seen["grafana"][1]["partial"] is True
+    assert "# only: resolver" in capsys.readouterr().out
+    assert _run(envfile) == 0
+    assert seen["frontier"][1]["partial"] is False and seen["grafana"][1]["partial"] is False
+    assert len(seen["nomad"][0]) == 2
+
+
+def test_service_refuses_prune_and_unknown_names(tmp_path, envfile, secrets, seen, capsys):
+    assert _run(envfile, "--service", "resolver", "--prune") == 1
+    assert "--prune needs every service" in capsys.readouterr().err
+    assert _run(envfile, "--service", "resolver", "--service", "nope") == 1
+    assert "--service: not in this environment: nope" in capsys.readouterr().err
+    p = tmp_path / "e.yml"
+    p.write_text(FULL + "services: [certwatch]\n")
+    assert _run(p, "--service", "resolver") == 1
+    assert seen == {}
+
+
+def _claims_and_reads() -> list[ServiceSpec]:
+    """certwatch keeps large payloads in a bucket; resolver reads its table and archives its
+    topic."""
+    certwatch = load_spec(FIXTURES / "certwatch/service.yml").model_dump(
+        by_alias=True, exclude_unset=True
+    )
+    certwatch["buckets"] = {"claims": {}}
+    certwatch["kafka"]["produces"]["entries"]["large_payloads"] = "claims"
+    certwatch["components"]["worker"]["writes_buckets"] = ["claims"]
+    resolver = load_spec(FIXTURES / "resolver/service.yml").model_dump(
+        by_alias=True, exclude_unset=True
+    )
+    resolver["clickhouse"] = {"database": "resolver"}
+    resolver["buckets"] = {"archive": {}}
+    resolver["archives"] = {
+        "entries": {"topic": "certwatch.entries.v1", "bucket": "archive", "node_class": "storage"}
+    }
+    resolver["components"]["report"] = {
+        "kind": "scheduled",
+        "schedule": "0 5 * * *",
+        "node_class": "services",
+        "resources": {"cpu": 100, "memory": 128},
+        "reads": ["certwatch.domains"],
+    }
+    return [ServiceSpec.model_validate(s) for s in (certwatch, resolver)]
+
+
+def test_the_plan_of_one_service_is_its_part_of_the_full_plan():
+    specs = _claims_and_reads()
+    one = [s for s in specs if s.name == "resolver"]
+
+    def mine(items):
+        return [x for x in items if x.service == "resolver"]
+
+    full = storage_plan(specs, "dev")
+    part = storage_plan(one, "dev", specs)
+    assert part.users == mine(full.users) and part.buckets == mine(full.buckets)
+    assert any("dev-certwatch-claims" in u.read for u in part.users)
+
+    assert users.plan(one, "dev", None, specs) == mine(users.plan(specs, "dev"))
+    with pytest.raises(ValueError, match="isn't in the set"):
+        users.plan(one, "dev")
+
+    platform = Platform(
+        "registry.example", "http://api:8400", kafka_bootstrap="kafka:9092",
+        clickhouse_url="http://ch:8123", s3_endpoint="http://minio:9000",
+        archive_image="registry.example/archive:1",
+    )  # fmt: skip
+    jobs = mine(nomad_plan(specs, "dev", "abc1234", platform).jobs)
+    assert nomad_plan(one, "dev", "abc1234", platform, specs).jobs == jobs
+    report = next(j for j in jobs if j.component == "report")
+    env = report.job["TaskGroups"][0]["Tasks"][0]["Env"]
+    assert env["LEASEHOLD_PLANNER_DATABASES"] == '{"certwatch":"certwatch"}'
+
+
+def test_grafana_without_shared_keeps_the_services_own():
+    services = [(load_spec(FIXTURES / "resolver/service.yml"), {})]
+    p = grafana_plan(services, "prod")
+    part = grafana_apply.without_shared(p)
+    assert {d.service for d in part.dashboards} == {"resolver"}
+    assert [f.title for f in part.folders] == ["resolver"]
+    assert part.rules and {r.folder_uid for r in part.rules} == {part.folders[0].uid}
+    assert len(p.rules) > len(part.rules) and len(p.folders) == 2

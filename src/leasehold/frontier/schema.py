@@ -267,8 +267,11 @@ def _fmt(v) -> str:
     return repr(v)
 
 
-def diff_task_types(conn: psycopg.Connection, env: str, specs: list[ServiceSpec]) -> TaskTypeDiff:
-    """Compare the task types in ``service.yml`` with the database.
+def diff_task_types(
+    conn: psycopg.Connection, env: str, specs: list[ServiceSpec], partial: bool = False
+) -> TaskTypeDiff:
+    """Compare the task types in ``service.yml`` with the database. ``partial``: ``specs``
+    aren't all services, so task types of other services are left alone.
 
     Task types that no service declares anymore are marked ``declared = false``,
     never dropped: their rows may still be needed (an import, a rename). They're
@@ -290,6 +293,7 @@ def diff_task_types(conn: psycopg.Connection, env: str, specs: list[ServiceSpec]
         for r in rows
     }
 
+    names = {spec.name for spec in specs}
     d = TaskTypeDiff()
     for name, want in sorted(desired.items()):
         have = existing.get(name)
@@ -311,7 +315,7 @@ def diff_task_types(conn: psycopg.Connection, env: str, specs: list[ServiceSpec]
             d.changes.append(TaskTypeChange("redeclare", name))
     d.warnings += _unknown_proxy_names(conn, specs)
     for name, have in sorted(existing.items()):
-        if name in desired:
+        if name in desired or (partial and have["service"] not in names):
             continue
         if have["declared"]:
             d.changes.append(TaskTypeChange("undeclare", name, "no service.yml declares it"))
