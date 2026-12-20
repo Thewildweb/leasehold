@@ -128,6 +128,19 @@ def only(p: GrafanaPlan, uids: set[str]) -> GrafanaPlan:
     return GrafanaPlan(p.env, [f for f in p.folders if f.uid in folders], dashboards, [])
 
 
+def without_shared(p: GrafanaPlan) -> GrafanaPlan:
+    """The plan of some services only: without the dashboards, rules and folder that belong to
+    the whole environment, as the cockpit lists every service."""
+    dashboards = [d for d in p.dashboards if d.service is not None]
+    folders = {d.folder_uid for d in dashboards}
+    return GrafanaPlan(
+        p.env,
+        [f for f in p.folders if f.uid in folders],
+        dashboards,
+        [r for r in p.rules if r.folder_uid in folders],
+    )
+
+
 def diff(g: Grafana, p: GrafanaPlan) -> GrafanaDiff:
     d = GrafanaDiff()
     for f in p.folders:

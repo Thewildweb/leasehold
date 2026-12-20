@@ -10,6 +10,7 @@ import psycopg
 import pytest
 from psycopg import AsyncConnection, sql
 
+from leasehold import steps
 from leasehold.frontier import schema
 from leasehold.frontier.store import (
     AckItem,
@@ -97,6 +98,23 @@ def test_task_type_changes_and_undeclare(env):
             ("redeclare", "feeder.item"),
             ("update", "jobs.once"),
         ]
+
+
+def test_some_services_only_leaves_other_task_types_alone(env):
+    jobs = [s.model_copy(deep=True) for s in SPECS if s.name == "jobs"]
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        assert schema.diff_task_types(conn, env, jobs, partial=True).empty
+        del jobs[0].frontier.task_types["jobs.once"]
+        d = schema.diff_task_types(conn, env, jobs, partial=True)
+        assert [(c.action, c.name) for c in d.changes] == [("undeclare", "jobs.once")]
+        conn.execute(
+            sql.SQL("DELETE FROM {s}.schema_migrations WHERE version = %s").format(
+                s=sql.Identifier(schema.schema_name(env))
+            ),
+            (schema.LATEST,),
+        )
+    with pytest.raises(ValueError, match="needs migrating"):
+        steps.frontier(print, jobs, env, dsn=DSN, yes=True, partial=True)
 
 
 # --- upsert -----------------------------------------------------------------------------------

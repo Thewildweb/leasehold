@@ -117,10 +117,12 @@ def _days(seconds: float) -> int:
     return max(1, math.ceil(seconds / 86400))
 
 
-def plan(specs: list[ServiceSpec], env: str) -> StoragePlan:
+def plan(specs: list[ServiceSpec], env: str, known: list[ServiceSpec] | None = None) -> StoragePlan:
+    """``known``: every service, to find the buckets of the large payloads that ``specs``
+    consume (default: ``specs``)."""
     naming.check_env(env)
     result = StoragePlan(env=env)
-    claims = {t: b for s in specs for t, b in s.large_payload_buckets().items()}
+    claims = {t: b for s in known or specs for t, b in s.large_payload_buckets().items()}
 
     for spec in specs:
         claim_rules: dict[str, list[LifecycleRule]] = {}

@@ -658,21 +658,30 @@ def window_cron(window: dict) -> str:
     return Window(**window).cron()
 
 
-def plan(specs: list[ServiceSpec], env: str, version: str, platform: Platform) -> NomadPlan:
-    """Every component's job. ``version`` is the git SHA the images are tagged with."""
+def plan(
+    specs: list[ServiceSpec],
+    env: str,
+    version: str,
+    platform: Platform,
+    known: list[ServiceSpec] | None = None,
+) -> NomadPlan:
+    """Every component's job. ``version`` is the git SHA the images are tagged with.
+    ``known``: every service, to look up the topics, buckets and databases of other services
+    that ``specs`` use (default: ``specs``)."""
     naming.check_env(env)
+    known = known or specs
     platform = replace(
         platform,
         payload_models={
-            str(s.topic_ref(name)): t.payload_model for s in specs for name, t in s.topics().items()
+            str(s.topic_ref(name)): t.payload_model for s in known for name, t in s.topics().items()
         }
         | platform.payload_models,
-        databases={s.name: s.clickhouse.database for s in specs if s.clickhouse}
+        databases={s.name: s.clickhouse.database for s in known if s.clickhouse}
         | platform.databases,
-        claim_buckets={str(t): str(b) for s in specs for t, b in s.large_payload_buckets().items()}
+        claim_buckets={str(t): str(b) for s in known for t, b in s.large_payload_buckets().items()}
         | platform.claim_buckets,
         topic_partitions={
-            str(s.topic_ref(name)): t.partitions for s in specs for name, t in s.topics().items()
+            str(s.topic_ref(name)): t.partitions for s in known for name, t in s.topics().items()
         }
         | platform.topic_partitions,
     )

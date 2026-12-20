@@ -756,6 +756,9 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         for p in problems:
             print(p, file=sys.stderr)
         return 1
+    if args.service and args.prune:
+        print("--prune needs every service; leave out --service", file=sys.stderr)
+        return 1
     specs = _load_all(args.paths)
     if specs is None:
         return 1
@@ -768,8 +771,18 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         specs = [s for s in specs if s.name in e.services]
         if left_out:
             print(f"# not in this environment: {', '.join(left_out)}")
+    # With --service the steps plan the named services only, and look up what those use of
+    # other services (databases, topics, buckets) in ``known``.
+    known, partial = specs, bool(args.service)
+    if partial:
+        unknown = sorted(set(args.service) - {s.name for s in specs})
+        if unknown:
+            print(f"--service: not in this environment: {', '.join(unknown)}", file=sys.stderr)
+            return 1
+        specs = [s for s in specs if s.name in args.service]
+        print(f"# only: {', '.join(sorted(s.name for s in specs))}")
     if no_storage:
-        p = storage_plan(specs, e.env)
+        p = storage_plan(specs, e.env, known)
         users = sorted({b.service for b in p.buckets} | {u.service for u in p.users})
         if users:
             print(f"step storage needs the 'storage' section ({', '.join(users)} use buckets)",
@@ -787,7 +800,9 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             print, specs, e.env, bootstrap=e.kafka.bootstrap, username=e.kafka.username,
             password=secrets["kafka"], **kw,
         ),
-        "frontier": lambda: steps.frontier(print, specs, e.env, dsn=secrets["dsn"], yes=args.yes),
+        "frontier": lambda: steps.frontier(
+            print, specs, e.env, dsn=secrets["dsn"], yes=args.yes, partial=partial,
+        ),
         "credentials": lambda: steps.credentials(
             print, specs, e.env, bootstrap=e.kafka.bootstrap, kafka_username=e.kafka.username,
             kafka_password=secrets["kafka"], nomad_url=e.nomad.url,
@@ -796,7 +811,7 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         "storage": lambda: steps.storage(
             print, specs, e.env, endpoint=e.storage.endpoint, access_key=e.storage.access_key,
             secret_key=secrets["storage"], region=e.storage.region, nomad_url=e.nomad.url,
-            nomad_token=secrets["nomad"], **kw,
+            nomad_token=secrets["nomad"], known=known, **kw,
         ),
         "clickhouse": lambda: steps.clickhouse(
             print, _with_dirs(specs, args.paths), e.env, url=e.clickhouse.url,
@@ -805,13 +820,13 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             nomad_token=secrets["nomad"], accept_tables=set(args.accept_table or []),
             assume_passwords=new_passwords, reads_from=e.reads_from,
             clickhouse_endpoint=e.storage.for_clickhouse if e.storage else None,
-            busy_tables=tuple(e.snapshots.busy_tables), **kw,
+            busy_tables=tuple(e.snapshots.busy_tables), known=known, **kw,
         ),
         "grafana": lambda: steps.grafana(
             print, dashboards(), e.env, url=e.grafana.url,
             token=secrets.get("grafana_token"), user=e.grafana.user,
             password=secrets.get("grafana_password"), prometheus_uid=e.grafana.prometheus_uid,
-            clickhouse_uid=e.grafana.clickhouse_uid, **kw,
+            clickhouse_uid=e.grafana.clickhouse_uid, partial=partial, **kw,
         ),
         "nomad": lambda: steps.nomad(
             print, specs, e.env, url=e.nomad.url, token=secrets["nomad"], sha=args.sha,
@@ -825,7 +840,7 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             archive_image=e.jobs.archive_image, snapshot_image=e.jobs.snapshot_image,
             snapshot_settings=_loader_settings(specs, args.paths, e.env, e.snapshots),
             gpu_node_pool=e.jobs.gpu_node_pool,
-            only=set(args.job) if args.job else None, **kw,
+            only=set(args.job) if args.job else None, known=known, **kw,
         ),
     }  # fmt: skip
 
@@ -1398,6 +1413,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run only this step; repeatable")  # fmt: skip
     ap.add_argument("--skip", action="append", default=[], choices=steps.ORDER, metavar="STEP",
                     help="leave out this step; repeatable")  # fmt: skip
+    ap.add_argument("--service", action="append", metavar="SERVICE",
+                    help="apply only this service; repeatable. PATHS still names every "
+                         "service, to look up what it reads from others. Leaves alone what "
+                         "belongs to all services (frontier migrations, the cockpit and "
+                         "platform alerts). Not with --prune")  # fmt: skip
     ap.add_argument("--job", action="append", metavar="JOB",
                     help="nomad step: apply only this job; repeatable")  # fmt: skip
     ap.add_argument("--accept-table", action="append", metavar="DATABASE.TABLE",

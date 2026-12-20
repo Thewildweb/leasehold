@@ -51,6 +51,12 @@ uv run leasehold apply path/to/services -e dev/environment.yml --sha <git-sha>  
 
 `leasehold --help` lists the commands; every apply step is a dry run unless `--yes`.
 
+`leasehold apply ... --service NAME` (repeatable) applies only the named services, so that
+other services' pending changes stay out. Still give the paths of every service: databases,
+topics and buckets of other services are looked up there. It leaves alone what belongs to
+all services: frontier migrations, other services' task types, the cockpit and the platform
+alerts. It can't be combined with `--prune`.
+
 Egress addresses, provider rules and budgets live in one directory of YAML files
 (`registry.yml`, `providers.yml`, `budgets.yml`; formats in `leasehold.egress.config`),
 written to a Postgres schema all environments share:
